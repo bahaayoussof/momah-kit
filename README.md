@@ -47,7 +47,7 @@ The site lets developers find a component, read its guide, and view the full sou
 - turns the `.md` guide into the "Guide" tab
 - adds one tab per `.cshtml`, `.js` and `.css` file with the full source
 
-`docs/components/` is wiped and regenerated on every run, so edit the files under `components/`, never the generated copies. A new component also needs an entry in `sidebars.js` and in `src/pages/components/index.js`.
+Each page has exactly one writer, recorded in `docs/components/.docs-ownership.json` together with the hashes of its images. Sync compares content (never file timestamps), never deletes files, and never overwrites a page owned by the `add`/`update` workflow, a page edited by hand, or a screenshot replaced in `docs/`; it lists them in its summary instead. `npm run update` needs `--take-ownership` to take a page away from sync. Overwriting is explicit and per component: `--force=<Name>[,<Name>]`, or `--force-all`; bare `--force` is rejected. Only one documentation command can write at a time (repository lock `.docs-tooling.lock`; stale locks from crashed runs are cleared automatically). `npm run docs:check` validates the docs read-only (`sync-docs --dry-run --strict`). See [scripts/README.md](scripts/README.md) for the full ownership model, lock, failure recovery and flags. A new component also needs an entry in `sidebars.js` and in `src/pages/components/index.js`.
 
 Run manually:
 

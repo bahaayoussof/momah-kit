@@ -8,6 +8,9 @@
 .docusaurus
 .cache-loader
 /src/components/Playground/generated.js
+# Documentation tooling lock (scripts/docs-lock.js); never commit a held or stale lock
+/.docs-tooling.lock
+/.docs-tooling.lock.*
 
 # Misc
 .DS_Store

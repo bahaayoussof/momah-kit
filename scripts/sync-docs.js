@@ -1,38 +1,77 @@
 const fs = require("fs");
 const path = require("path");
+const {
+  OWNERS,
+  getDocsRoot,
+  getComponentDocsDir,
+  sameText,
+  sameBytes,
+  hashText,
+  writeTextIfChanged,
+  copyFileIfChanged,
+  loadOwnership,
+  saveOwnership,
+  getOwner,
+  recordWrite,
+  getImageHash,
+  getPending,
+  hashFile,
+} = require("./docs-ownership");
+const { exit, acquireDocsLock, runCli } = require("./docs-lock");
 
-const docSiteDir = path.join(__dirname, "..");
-const candidateDirs = [
-  path.join(__dirname, "../../components"),
-  path.join(__dirname, "../../designes/component/components"),
-  path.join(__dirname, "../designes/component/components"),
-  path.join(docSiteDir, "../designes/component/components"),
-];
-const componentsDir = candidateDirs.find((d) => fs.existsSync(d));
-const targetDocsDir = path.join(docSiteDir, "docs/components");
+// Flags:
+//   --force=<Name>[,<Name>]  regenerate only the named pages (and their images) from the
+//                            component library, overwriting conflicts and reclaiming
+//                            pages owned by the add/update workflow.
+//   --force-all              the same for every component.
+//   --force                  (bare) rejected: name the components or use --force-all.
+//   --dry-run                print the plan; write nothing.
+//   --strict                 exit 1 when anything was not synchronized (page or image
+//                            conflict, or a page owned by the add/update workflow).
+// Forced overwrites and reclaims are printed before anything is written.
+const args = process.argv.slice(2);
+const DRY_RUN = args.includes("--dry-run");
+const STRICT = args.includes("--strict");
+const FORCE_ALL = args.includes("--force-all");
+const forceArgs = args.filter((a) => a.startsWith("--force="));
+const FORCE_NAMES = new Set(
+  forceArgs
+    .flatMap((a) => a.slice("--force=".length).split(","))
+    .map((n) => n.trim().replace(/^_/, ""))
+    .filter(Boolean),
+);
 
-if (!componentsDir) {
-  console.log(
-    "⚠️ Source components folder not found (running in CI/Vercel or standalone repo).",
-  );
-  console.log(
-    "Skipping docs sync and using committed docs in docs/components/.",
-  );
+function failUsage(message) {
+  console.error(`❌ ${message}`);
+  console.error("   Use --force=<Name>[,<Name>] for specific components, or --force-all for every component.");
+  console.error("   Nothing was written.");
+  exit(1);
+}
+const isForced = (docName) => FORCE_ALL || FORCE_NAMES.has(docName);
 
-  const playgroundFile = path.join(
-    docSiteDir,
-    "src/components/Playground/generated.js",
-  );
-  if (!fs.existsSync(playgroundFile)) {
-    fs.mkdirSync(path.dirname(playgroundFile), { recursive: true });
-    fs.writeFileSync(
-      playgroundFile,
-      `export const generatedComponents = {};`,
-      "utf8",
-    );
+const docSiteDir = getDocsRoot();
+const targetDocsDir = getComponentDocsDir(docSiteDir);
+const playgroundFile = path.join(docSiteDir, "src/components/Playground/generated.js");
+const PLAYGROUND_STUB = `export const generatedComponents = {};`;
+
+function resolveComponentsDir() {
+  if (process.env.MOMAH_COMPONENTS_DIR) {
+    const dir = path.resolve(process.env.MOMAH_COMPONENTS_DIR);
+    if (!fs.existsSync(dir)) {
+      console.error(`❌ MOMAH_COMPONENTS_DIR does not exist: ${dir}`);
+      exit(1);
+    }
+    return dir;
   }
-
-  process.exit(0);
+  // A redirected docs root (tests) must never fall back to the real sibling folders.
+  if (process.env.MOMAH_DOCS_ROOT) return undefined;
+  const candidateDirs = [
+    path.join(__dirname, "../../components"),
+    path.join(__dirname, "../../designes/component/components"),
+    path.join(__dirname, "../designes/component/components"),
+    path.join(docSiteDir, "../designes/component/components"),
+  ];
+  return candidateDirs.find((d) => fs.existsSync(d));
 }
 
 // Helper to escape characters that crash the MDX parser outside of code blocks
@@ -382,75 +421,8 @@ function convertCshtmlToJsTemplate(content, componentName) {
   };
 }
 
-// Clean and create target docs dir
-if (fs.existsSync(targetDocsDir)) {
-  fs.rmSync(targetDocsDir, { recursive: true, force: true });
-}
-fs.mkdirSync(targetDocsDir, { recursive: true });
-
-// Read all directories in components folder
-const items = fs.readdirSync(componentsDir, { withFileTypes: true });
-const generatedComponents = {};
-
-items.forEach((item) => {
-  if (!item.isDirectory()) return;
-  const name = item.name;
-
-  // Filter for component directories (start with _ or is momah-table)
-  if (!name.startsWith("_") && name !== "momah-table") return;
-
-  // Excluded components: SelectInput and StatusModal
-  if (name === "_SelectInput" || name === "_StatusModal" || name === "SelectInput" || name === "StatusModal") return;
-
-  const componentSrcDir = path.join(componentsDir, name);
-  const targetComponentName = name.startsWith("_") ? name.substring(1) : name;
-  const componentDestDir = path.join(targetDocsDir, targetComponentName);
-
-  fs.mkdirSync(componentDestDir, { recursive: true });
-
-  // Find all files in the component folder
-  const files = fs.readdirSync(componentSrcDir);
-  let mdFile = null;
-  const codeFiles = [];
-  const images = [];
-
-  files.forEach((file) => {
-    const ext = path.extname(file).toLowerCase();
-    if (ext === ".md") {
-      mdFile = file;
-    } else if ([".cshtml", ".js", ".css"].includes(ext)) {
-      codeFiles.push(file);
-    } else if ([".png", ".jpg", ".jpeg", ".gif", ".svg"].includes(ext)) {
-      images.push(file);
-    }
-  });
-
-  // Copy images
-  images.forEach((img) => {
-    fs.copyFileSync(
-      path.join(componentSrcDir, img),
-      path.join(componentDestDir, img),
-    );
-  });
-
-  // Extract real markup if .cshtml exists
-  const cshtmlFile = files.find((f) => f.endsWith(".cshtml"));
-  if (cshtmlFile) {
-    const cshtmlContent = fs.readFileSync(
-      path.join(componentSrcDir, cshtmlFile),
-      "utf8",
-    );
-    try {
-      generatedComponents[targetComponentName] = convertCshtmlToJsTemplate(
-        cshtmlContent,
-        targetComponentName,
-      );
-    } catch (e) {
-      console.error(`Failed parsing cshtml for ${name}:`, e);
-    }
-  }
-
-  if (mdFile) {
+/** Build a component page (Guide tab from the .md, one tab per source file). */
+function buildComponentMdx(targetComponentName, componentSrcDir, mdFile, codeFiles) {
     let mdContent = fs.readFileSync(path.join(componentSrcDir, mdFile), "utf8");
 
     // Run escaping on markdown content to prevent MDX compilation errors
@@ -502,20 +474,352 @@ ${codeContent}
     });
 
     mdxContent += `</Tabs>\n`;
+    return mdxContent;
+}
 
-    fs.writeFileSync(
-      path.join(componentDestDir, "index.mdx"),
-      mdxContent,
-      "utf8",
-    );
-    console.log(`Synced ${name} -> docs/components/${targetComponentName}`);
+/* ============================== main ============================== */
+// Everything that reads or writes documentation state runs inside main(), under
+// runCli(), so the tooling lock is released in a `finally` on every exit path.
+function main() {
+  if (args.includes("--force")) {
+    failUsage("Bare --force is no longer supported because it overwrote every page.");
   }
-});
+  if (forceArgs.length && FORCE_NAMES.size === 0) {
+    failUsage("--force= needs at least one component name.");
+  }
+  if (FORCE_ALL && FORCE_NAMES.size) {
+    failUsage("Use either --force=<Name> or --force-all, not both.");
+  }
 
-// Output all parsed templates for playground use (disabled - output empty object)
-fs.writeFileSync(
-  path.join(docSiteDir, "src/components/Playground/generated.js"),
-  `export const generatedComponents = {};`,
-  "utf8",
-);
-console.log("Playground templates generation bypassed (disabled).");
+  const componentsDir = resolveComponentsDir();
+
+  // Lock before reading any state this run may modify. Dry runs write nothing
+  // and do not lock (so `npm run docs:check` works while a writer is running).
+  if (!DRY_RUN) acquireDocsLock(docSiteDir, "sync-docs");
+
+  if (!componentsDir) {
+    if (FORCE_ALL || FORCE_NAMES.size) {
+      failUsage("Cannot force: the component library was not found.");
+    }
+    console.log(
+      "⚠️ Source components folder not found (running in CI/Vercel or standalone repo).",
+    );
+    console.log(
+      "Skipping docs sync and using committed docs in docs/components/.",
+    );
+
+    if (!DRY_RUN && !fs.existsSync(playgroundFile)) {
+      writeTextIfChanged(playgroundFile, PLAYGROUND_STUB);
+    }
+    return;
+  }
+
+  let ownership;
+  try {
+    ownership = loadOwnership(targetDocsDir);
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    exit(1);
+  }
+
+  /**
+   * Phase 1 builds a plan without writing anything. Each entry:
+   *   { docName, srcName, destMdx, mdx (null when the component has no .md guide),
+   *     action, images: [{ img, src, dest, action }] }
+   * Phase 2 prints forced overwrites/reclaims; phase 3 applies the plan.
+   */
+  const plan = [];
+  const PAGE_WRITES = new Set(["create", "regenerate", "forced", "reclaim"]);
+
+  /**
+   * Page decision. Content-based only:
+   *  forced component (--force=Name / --force-all):
+   *    missing -> create; differs -> forced; identical but not sync-owned -> reclaim;
+   *    identical and sync-owned -> unchanged
+   *  otherwise:
+   *    owned by the add/update workflow -> owned-by-workflow (never written)
+   *    missing                          -> create
+   *    identical to generated output    -> unchanged (no write)
+   *    differs, sync wrote it last      -> regenerate
+   *    differs, changed by anything else or never recorded -> conflict (untouched)
+   */
+  function decidePage(docName, currentContent, generated) {
+    const owner = getOwner(ownership, docName);
+    if (isForced(docName)) {
+      if (currentContent === null) return "create";
+      if (!sameText(currentContent, generated)) return "forced";
+      return owner === OWNERS.WORKFLOW ? "reclaim" : "unchanged";
+    }
+    // An update was interrupted: only update-component may resolve it.
+    if (getPending(ownership, docName)) return "pending";
+    if (owner === OWNERS.WORKFLOW) return "owned-by-workflow";
+    if (currentContent === null) return "create";
+    if (sameText(currentContent, generated)) return "unchanged";
+    const entry = ownership.components[docName];
+    if (owner === OWNERS.SYNC && entry.hash === hashText(currentContent)) return "regenerate";
+    return "conflict";
+  }
+
+  /**
+   * Image decision for a page sync may write. An image in docs that differs from
+   * the library is only replaced when sync wrote those exact bytes last (recorded
+   * hash); otherwise it was changed independently and is kept as a conflict.
+   */
+  function decideImage(docName, src, dest) {
+    if (!fs.existsSync(dest)) return "copy";
+    if (!fs.statSync(dest).isFile()) return isForced(docName) ? "forced" : "conflict";
+    if (sameBytes(src, dest)) return "same";
+    if (isForced(docName)) return "forced";
+    const recorded = getOwner(ownership, docName) === OWNERS.SYNC ? getImageHash(ownership, docName, path.basename(dest)) : null;
+    return recorded && recorded === hashFile(dest) ? "copy" : "conflict";
+  }
+
+  // Read all directories in components folder
+  const items = fs.readdirSync(componentsDir, { withFileTypes: true });
+  const generatedComponents = {};
+
+  items.forEach((item) => {
+    if (!item.isDirectory()) return;
+    const name = item.name;
+
+    // Filter for component directories (start with _ or is momah-table)
+    if (!name.startsWith("_") && name !== "momah-table") return;
+
+    // Excluded components: SelectInput and StatusModal
+    if (name === "_SelectInput" || name === "_StatusModal" || name === "SelectInput" || name === "StatusModal") return;
+
+    const componentSrcDir = path.join(componentsDir, name);
+    const targetComponentName = name.startsWith("_") ? name.substring(1) : name;
+    const componentDestDir = path.join(targetDocsDir, targetComponentName);
+
+    const destMdx = path.join(componentDestDir, "index.mdx");
+
+    // Find all files in the component folder
+    const files = fs.readdirSync(componentSrcDir);
+    let mdFile = null;
+    const codeFiles = [];
+    const images = [];
+
+    files.forEach((file) => {
+      const ext = path.extname(file).toLowerCase();
+      if (ext === ".md") {
+        mdFile = file;
+      } else if ([".cshtml", ".js", ".css"].includes(ext)) {
+        codeFiles.push(file);
+      } else if ([".png", ".jpg", ".jpeg", ".gif", ".svg"].includes(ext)) {
+        images.push(file);
+      }
+    });
+
+    // Image decisions, only for pages sync is allowed to write.
+    const planImages = () =>
+      images.map((img) => {
+        const src = path.join(componentSrcDir, img);
+        const dest = path.join(componentDestDir, img);
+        return { img, src, dest, action: decideImage(targetComponentName, src, dest) };
+      });
+
+    // Extract real markup if .cshtml exists
+    const cshtmlFile = files.find((f) => f.endsWith(".cshtml"));
+    if (cshtmlFile) {
+      const cshtmlContent = fs.readFileSync(
+        path.join(componentSrcDir, cshtmlFile),
+        "utf8",
+      );
+      try {
+        generatedComponents[targetComponentName] = convertCshtmlToJsTemplate(
+          cshtmlContent,
+          targetComponentName,
+        );
+      } catch (e) {
+        console.error(`Failed parsing cshtml for ${name}:`, e);
+      }
+    }
+
+    if (mdFile) {
+      const mdxContent = buildComponentMdx(targetComponentName, componentSrcDir, mdFile, codeFiles);
+
+      const currentContent = fs.existsSync(destMdx) ? fs.readFileSync(destMdx, "utf8") : null;
+      const action = decidePage(targetComponentName, currentContent, mdxContent);
+      const writable = PAGE_WRITES.has(action) || action === "unchanged";
+      plan.push({
+        docName: targetComponentName,
+        srcName: name,
+        destMdx,
+        mdx: mdxContent,
+        action,
+        ownedDiffers:
+          action === "owned-by-workflow" && (currentContent === null || !sameText(currentContent, mdxContent)),
+        images: writable ? planImages() : [],
+      });
+    } else {
+      // No guide (.md): previous behaviour was to copy images only (never for workflow-owned pages).
+      const owned = getOwner(ownership, targetComponentName) === OWNERS.WORKFLOW && !isForced(targetComponentName);
+      plan.push({
+        docName: targetComponentName,
+        srcName: name,
+        destMdx,
+        mdx: null,
+        action: owned ? "owned-by-workflow" : "images-only",
+        ownedDiffers: false,
+        images: owned ? [] : planImages(),
+      });
+    }
+  });
+
+  /* ---------------- Phase 2: validate and report before writing ---------------- */
+
+  const knownNames = new Set(plan.map((p) => p.docName));
+  const unknown = [...FORCE_NAMES].filter((n) => !knownNames.has(n));
+  if (unknown.length) {
+    failUsage(
+      `Unknown component(s) for --force: ${unknown.join(", ")}. Known: ${[...knownNames].sort().join(", ")}.`,
+    );
+  }
+
+  const forcedPages = plan.filter((p) => p.action === "forced").map((p) => p.docName);
+  // Any forced write to a page the add/update workflow owns also takes ownership back.
+  const reclaimedPages = plan
+    .filter(
+      (p) =>
+        isForced(p.docName) &&
+        getOwner(ownership, p.docName) === OWNERS.WORKFLOW &&
+        (PAGE_WRITES.has(p.action) || p.action === "images-only"),
+    )
+    .map((p) => p.docName);
+  const forcedImages = plan.flatMap((p) => p.images.filter((i) => i.action === "forced").map((i) => `${p.docName}/${i.img}`));
+  const discardedPending = plan
+    .filter((p) => isForced(p.docName) && getPending(ownership, p.docName) && p.action !== "images-only")
+    .map((p) => p.docName);
+  if (forcedPages.length || reclaimedPages.length || forcedImages.length || discardedPending.length) {
+    console.log(`⚠️  Forced plan${DRY_RUN ? " (dry run, not applied)" : " (applying next)"}:`);
+    if (forcedPages.length) console.log(`    pages overwritten: ${forcedPages.join(", ")}`);
+    if (reclaimedPages.length) console.log(`    ownership reclaimed from add/update: ${reclaimedPages.join(", ")}`);
+    if (forcedImages.length) console.log(`    images overwritten: ${forcedImages.join(", ")}`);
+    if (discardedPending.length) console.log(`    interrupted updates discarded: ${discardedPending.join(", ")}`);
+  } else if (FORCE_ALL || FORCE_NAMES.size) {
+    console.log("ℹ Forced plan: nothing to overwrite or reclaim.");
+  }
+
+  /* ---------------- Phase 3: apply (images first, then the page) ---------------- */
+
+  const report = {
+    created: [],
+    regenerated: [],
+    forced: [],
+    reclaimed: [],
+    unchanged: [],
+    ownedByWorkflow: [],
+    conflicts: [],
+    pending: [],
+    imagesCopied: [],
+    imageConflicts: [],
+  };
+
+  if (!DRY_RUN && !fs.existsSync(targetDocsDir)) {
+    fs.mkdirSync(targetDocsDir, { recursive: true });
+  }
+
+  for (const entry of plan) {
+    const { docName, srcName, action } = entry;
+
+    if (action === "owned-by-workflow") {
+      report.ownedByWorkflow.push({ name: docName, differs: entry.ownedDiffers });
+      continue;
+    }
+    if (action === "conflict") {
+      report.conflicts.push(docName);
+      continue;
+    }
+    if (action === "pending") {
+      report.pending.push(docName);
+      continue;
+    }
+
+    // Images first, so a page is never written pointing at an image that failed to copy.
+    const imageHashes = {};
+    for (const image of entry.images) {
+      const label = `${docName}/${image.img}`;
+      if (image.action === "conflict") {
+        report.imageConflicts.push(label);
+        continue;
+      }
+      if (image.action === "copy" || image.action === "forced") {
+        report.imagesCopied.push(label);
+        if (DRY_RUN) continue;
+        copyFileIfChanged(image.src, image.dest);
+      }
+      imageHashes[image.img] = hashFile(image.src);
+    }
+
+    if (action === "images-only") continue;
+
+    if (PAGE_WRITES.has(action)) {
+      if (!DRY_RUN) writeTextIfChanged(entry.destMdx, entry.mdx);
+      const bucket = { create: report.created, regenerate: report.regenerated, forced: report.forced, reclaim: report.reclaimed };
+      bucket[action].push(docName);
+      console.log(`${DRY_RUN ? "[dry-run] would sync" : "Synced"} ${srcName} -> docs/components/${docName} (${action})`);
+    } else {
+      report.unchanged.push(docName);
+    }
+    // Confirms or transfers ownership to sync, with the image bytes it wrote/confirmed.
+    recordWrite(ownership, docName, OWNERS.SYNC, entry.mdx, imageHashes);
+  }
+
+  if (!DRY_RUN) {
+    try {
+      saveOwnership(targetDocsDir, ownership);
+    } catch (err) {
+      console.error(`❌ Pages were written but the ownership record could not be saved: ${err.message}`);
+      console.error("   Fix the problem and re-run: pages identical to the generated output are re-adopted,");
+      console.error("   anything else is reported as a conflict and left untouched.");
+      exit(1);
+    }
+  }
+
+  // Output all parsed templates for playground use (disabled - output empty object)
+  if (!DRY_RUN) writeTextIfChanged(playgroundFile, PLAYGROUND_STUB);
+  console.log("Playground templates generation bypassed (disabled).");
+
+  // ---- Summary: nothing is skipped silently ----
+  console.log(
+    `\nDocs sync${DRY_RUN ? " (dry run)" : ""}: ${report.created.length} created, ` +
+      `${report.regenerated.length} regenerated, ${report.forced.length} forced, ` +
+      `${report.reclaimed.length} reclaimed, ${report.unchanged.length} unchanged, ` +
+      `${report.ownedByWorkflow.length} owned by add/update, ${report.conflicts.length} conflicts, ` +
+      `${report.imagesCopied.length} images copied, ${report.imageConflicts.length} image conflicts.`,
+  );
+  const ownedDiffering = report.ownedByWorkflow.filter((o) => o.differs).map((o) => o.name);
+  if (ownedDiffering.length) {
+    console.log(
+      `⚠️  Not synchronized (owned by add/update workflow, component library differs): ${ownedDiffering.join(", ")}` +
+        `\n    Update them with 'npm run update', or hand one back with 'node scripts/sync-docs.js --force=<Name>'.`,
+    );
+  }
+  if (report.conflicts.length) {
+    console.log(
+      `⚠️  CONFLICT, left untouched (page was edited outside sync-docs): ${report.conflicts.join(", ")}` +
+        `\n    Review the edits, then either move them into the component library or run --force=<Name> to overwrite.`,
+    );
+  }
+  if (report.imageConflicts.length) {
+    console.log(
+      `⚠️  IMAGE CONFLICT, kept as is (changed outside sync-docs): ${report.imageConflicts.join(", ")}` +
+        `\n    Copy the image into the component library, or run --force=<Name> to replace it.`,
+    );
+  }
+  if (report.pending.length) {
+    console.log(
+      `⚠️  INTERRUPTED UPDATE, left untouched: ${report.pending.join(", ")}` +
+        `\n    Re-run the same 'npm run update -- <Name> ...' command to complete or resume it.`,
+    );
+  }
+  if (
+    STRICT &&
+    (report.conflicts.length || ownedDiffering.length || report.imageConflicts.length || report.pending.length)
+  ) {
+    exit(1);
+  }
+}
+
+runCli(main);
