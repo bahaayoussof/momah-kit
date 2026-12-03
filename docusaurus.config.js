@@ -54,9 +54,9 @@ const config = {
     v4: true,
   },
 
-  // TODO: placeholder. Set the real production URL before deploying;
-  // canonical links and sitemap.xml are built from it.
-  url: "https://momah-components.example.com",
+  // Primary production domain. Canonical links, og:url, hreflang,
+  // structured data and sitemap.xml are all built from it.
+  url: "https://momah-kit.vercel.app",
   baseUrl: "/",
 
   onBrokenLinks: "warn",
